@@ -1,5 +1,5 @@
 // Bump this version whenever you replace app.js or index.html so phones pick up the new files.
-const CACHE = "gaa-tagger-v13";
+const CACHE = "gaa-tagger-v14";
 
 const CORE = [
   "./",
@@ -17,10 +17,11 @@ const CDN = [
   "https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js",
   "https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js",
   "https://cdn.tailwindcss.com/3.4.17",
+  "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2",
   "https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;500;600;700;800&display=swap"
 ];
 
-const KNOWN_HOSTS = ["cdnjs.cloudflare.com", "cdn.tailwindcss.com", "fonts.googleapis.com", "fonts.gstatic.com"];
+const KNOWN_HOSTS = ["cdn.jsdelivr.net", "cdnjs.cloudflare.com", "cdn.tailwindcss.com", "fonts.googleapis.com", "fonts.gstatic.com"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -63,6 +64,12 @@ self.addEventListener("fetch", (event) => {
         })
         .catch(() => caches.match("./index.html"))
     );
+    return;
+  }
+
+  // Settings file: always try the network first so edits show up straight away.
+  if (url.origin === self.location.origin && url.pathname.endsWith("/config.js")) {
+    event.respondWith(fetch(req).catch(() => caches.match(req)));
     return;
   }
 

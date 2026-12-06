@@ -706,10 +706,12 @@ function ZoneCompare({ teamA, teamB, zonesA, zonesB }) {
             bar(zonesA[k], TEAM_A),
             bar(zonesB[k], TEAM_B))))));
 }
-const GAMES_KEY = "gaa-tagger-games-v1";
+const LEGACY_GAMES_KEY = "gaa-tagger-games-v1";
+const LAST_USER_KEY = "gaa-tagger-lastuser-v1";
+let gamesKey = LEGACY_GAMES_KEY;
 function readGames() {
     try {
-        const raw = window.localStorage.getItem(GAMES_KEY);
+        const raw = window.localStorage.getItem(gamesKey);
         const arr = raw ? JSON.parse(raw) : [];
         return Array.isArray(arr) ? arr : [];
     }
@@ -719,12 +721,177 @@ function readGames() {
 }
 function writeGames(arr) {
     try {
-        window.localStorage.setItem(GAMES_KEY, JSON.stringify(arr));
+        window.localStorage.setItem(gamesKey, JSON.stringify(arr));
         return true;
     }
     catch (err) {
         return false;
     }
+}
+// ---------------- ACCOUNT + CLOUD SAVING (Supabase) ----------------
+const CLOUD_CFG = (typeof window !== "undefined" && window.GAA_CONFIG) || {};
+const CLOUD_CONFIGURED = !!(CLOUD_CFG.SUPABASE_URL && CLOUD_CFG.SUPABASE_ANON_KEY);
+const CLOUD_ON = CLOUD_CONFIGURED && typeof window !== "undefined" && !!window.supabase;
+let recoveryPending = typeof window !== "undefined" && /type=recovery/.test(window.location.hash || "");
+const URL_AUTH_ERROR = (() => {
+    try {
+        const m = /error_description=([^&]+)/.exec((typeof window !== "undefined" && window.location.hash) || "");
+        return m ? decodeURIComponent(m[1].replace(/\+/g, " ")) : "";
+    }
+    catch (err) {
+        return "";
+    }
+})();
+const sb = CLOUD_ON
+    ? window.supabase.createClient(CLOUD_CFG.SUPABASE_URL, CLOUD_CFG.SUPABASE_ANON_KEY, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
+    })
+    : null;
+function lsGet(key) {
+    try {
+        return window.localStorage.getItem(key);
+    }
+    catch (err) {
+        return null;
+    }
+}
+function lsSet(key, val) {
+    try {
+        if (val === null)
+            window.localStorage.removeItem(key);
+        else
+            window.localStorage.setItem(key, val);
+    }
+    catch (err) {
+        /* ignore */
+    }
+}
+function readSynced() {
+    try {
+        const arr = JSON.parse(lsGet(gamesKey + ":synced") || "[]");
+        return Array.isArray(arr) ? arr : [];
+    }
+    catch (err) {
+        return [];
+    }
+}
+function writeSynced(arr) {
+    lsSet(gamesKey + ":synced", JSON.stringify(arr.slice(-500)));
+}
+// Games deleted from the account on another device are hidden here, never wiped from this device's storage.
+function readHidden() {
+    try {
+        const arr = JSON.parse(lsGet(gamesKey + ":hidden") || "[]");
+        return Array.isArray(arr) ? arr : [];
+    }
+    catch (err) {
+        return [];
+    }
+}
+function visibleGames() {
+    const hidden = new Set(readHidden());
+    return readGames().filter((g) => !hidden.has(g.id));
+}
+// Each account gets its own storage on the device. Games tagged before accounts existed move into the first account that logs in.
+function activateUser(userId) {
+    gamesKey = LEGACY_GAMES_KEY + ":" + userId;
+    const legacy = lsGet(LEGACY_GAMES_KEY);
+    if (legacy) {
+        try {
+            const old = JSON.parse(legacy);
+            const mine = readGames();
+            const have = new Set(mine.map((g) => g.id));
+            const merged = mine.concat((Array.isArray(old) ? old : []).filter((g) => !have.has(g.id)));
+            merged.sort((a, b) => b.savedAt - a.savedAt);
+            if (writeGames(merged.slice(0, 25)))
+                lsSet(LEGACY_GAMES_KEY, null);
+        }
+        catch (err) {
+            /* leave legacy data alone */
+        }
+    }
+}
+async function cloudList() {
+    try {
+        const { data, error } = await sb.from("tagger_games").select("local_id,data,updated_at").order("updated_at", { ascending: false }).limit(200);
+        if (error)
+            return null;
+        return (data || []).map((r) => ({ id: r.local_id, savedAt: Date.parse(r.updated_at), state: r.data }));
+    }
+    catch (err) {
+        return null;
+    }
+}
+async function cloudSave(userId, state, savedAt) {
+    try {
+        const { error } = await sb.from("tagger_games").upsert({
+            user_id: userId,
+            local_id: state.gameId,
+            title: `${state.teamA || "Team A"} vs ${state.teamB || "Team B"}`,
+            data: state,
+            updated_at: new Date(savedAt).toISOString(),
+        }, { onConflict: "user_id,local_id" });
+        if (error)
+            return false;
+        const synced = readSynced();
+        if (synced.indexOf(state.gameId) === -1) {
+            synced.push(state.gameId);
+            writeSynced(synced);
+        }
+        return true;
+    }
+    catch (err) {
+        return false;
+    }
+}
+async function cloudDelete(localId) {
+    try {
+        const { error } = await sb.from("tagger_games").delete().eq("local_id", localId);
+        if (error)
+            return false;
+        writeSynced(readSynced().filter((x) => x !== localId));
+        return true;
+    }
+    catch (err) {
+        return false;
+    }
+}
+// Merge this device's games with the account's games. Returns the combined list, or null if the account couldn't be reached.
+async function syncGames(userId) {
+    const remote = await cloudList();
+    if (!remote)
+        return null;
+    const local = readGames();
+    const synced = new Set(readSynced());
+    const hidden = new Set();
+    const keep = [];
+    const remoteMap = new Map(remote.map((g) => [g.id, g]));
+    const out = new Map(remote.map((g) => [g.id, g]));
+    for (const lg of local) {
+        const rg = remoteMap.get(lg.id);
+        if (!rg) {
+            if (synced.has(lg.id)) {
+                // deleted on another device: hide it, but keep the data on this device
+                hidden.add(lg.id);
+                keep.push(lg);
+                continue;
+            }
+            if (await cloudSave(userId, lg.state, lg.savedAt)) {
+                out.set(lg.id, lg);
+                synced.add(lg.id);
+            }
+        }
+        else if (lg.savedAt > rg.savedAt + 1000) {
+            if (await cloudSave(userId, lg.state, lg.savedAt))
+                out.set(lg.id, lg);
+        }
+    }
+    remote.forEach((g) => synced.add(g.id));
+    writeSynced(Array.from(synced));
+    lsSet(gamesKey + ":hidden", JSON.stringify(Array.from(hidden)));
+    const merged = Array.from(out.values()).sort((a, b) => b.savedAt - a.savedAt);
+    writeGames(merged.concat(keep).sort((a, b) => b.savedAt - a.savedAt).slice(0, 25));
+    return merged;
 }
 function gameSummary(g) {
     const st = g.state;
@@ -1853,7 +2020,7 @@ function labelForEvent(e, restartLabel) {
         return e.scoreable ? "Foul Conceded · Scoreable" : "Foul Conceded";
     return "";
 }
-function GAATagger() {
+function GAATaggerApp({ user, onLogout }) {
     var _a;
     const [screen, setScreen] = useState("home");
     const [sport, setSport] = useState("football");
@@ -1888,6 +2055,11 @@ function GAATagger() {
     const [savedAt, setSavedAt] = useState(null);
     const [saveFailed, setSaveFailed] = useState(false);
     const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+    const [cloudState, setCloudState] = useState("idle");
+    const [syncState, setSyncState] = useState("idle");
+    const [syncMsg, setSyncMsg] = useState("");
+    const cloudSigRef = useRef("");
+    const cloudBusyRef = useRef(false);
     const snapRef = useRef(null);
     TEAM_A = (TEAM_COLOURS.find((x) => x.key === colourA) || { hex: DEFAULT_TEAM_A }).hex;
     TEAM_B = (TEAM_COLOURS.find((x) => x.key === colourB) || { hex: DEFAULT_TEAM_B }).hex;
@@ -1906,14 +2078,51 @@ function GAATagger() {
             return;
         const games = readGames().filter((g) => g.id !== snap.gameId);
         games.unshift({ id: snap.gameId, savedAt: Date.now(), state: snap });
+        if (user)
+            lsSet(gamesKey + ":hidden", JSON.stringify(readHidden().filter((x) => x !== snap.gameId)));
         const ok = writeGames(games.slice(0, 25));
         setSaveFailed(!ok);
         if (ok)
             setSavedAt(Date.now());
     }
+    async function pushCloud(force) {
+        if (!user || !sb || cloudBusyRef.current)
+            return;
+        const snap = snapRef.current;
+        if (!snap || !snap.gameId || snap.events.length === 0)
+            return;
+        const sig = JSON.stringify(snap);
+        if (!force && sig === cloudSigRef.current)
+            return;
+        cloudBusyRef.current = true;
+        setCloudState("saving");
+        const ok = await cloudSave(user.id, snap, Date.now());
+        cloudBusyRef.current = false;
+        if (ok)
+            cloudSigRef.current = sig;
+        setCloudState(ok ? "saved" : navigator.onLine === false ? "offline" : "error");
+    }
     useEffect(() => {
-        setSavedGames(readGames());
-    }, [screen]);
+        setSavedGames(user ? visibleGames() : readGames());
+        if (screen !== "home" || !user || !sb)
+            return undefined;
+        let cancelled = false;
+        setSyncState("syncing");
+        syncGames(user.id).then((merged) => {
+            if (cancelled)
+                return;
+            if (merged) {
+                setSavedGames(merged);
+                setSyncState("ok");
+            }
+            else {
+                setSyncState("offline");
+            }
+        });
+        return () => {
+            cancelled = true;
+        };
+    }, [screen, user && user.id]);
     useEffect(() => {
         if (screen === "home")
             return undefined;
@@ -1921,13 +2130,34 @@ function GAATagger() {
         return () => clearInterval(id);
     }, [screen]);
     useEffect(() => {
+        if (!user || !sb)
+            return undefined;
+        const id = setInterval(() => pushCloud(false), 15000);
+        const onOnline = () => pushCloud(false);
+        window.addEventListener("online", onOnline);
+        return () => {
+            clearInterval(id);
+            window.removeEventListener("online", onOnline);
+        };
+    }, [user && user.id]);
+    useEffect(() => {
+        if (user && screen !== "home")
+            pushCloud(false);
+    }, [screen]);
+    useEffect(() => {
         if (events.length > 0)
             saveNow();
+        if (!user || events.length === 0)
+            return undefined;
+        const t = setTimeout(() => pushCloud(false), 4000);
+        return () => clearTimeout(t);
     }, [events]);
     useEffect(() => {
         const onHide = () => {
-            if (document.visibilityState === "hidden")
+            if (document.visibilityState === "hidden") {
                 saveNow();
+                pushCloud(false);
+            }
         };
         window.addEventListener("pagehide", saveNow);
         document.addEventListener("visibilitychange", onHide);
@@ -1962,10 +2192,22 @@ function GAATagger() {
         setSavedAt(g.savedAt);
         setScreen(target);
     }
-    function deleteGame(id) {
+    async function deleteGame(id) {
         writeGames(readGames().filter((g) => g.id !== id));
-        setSavedGames(readGames());
+        setSavedGames((prev) => prev.filter((g) => g.id !== id));
         setConfirmDeleteId(null);
+        if (user && sb) {
+            const ok = await cloudDelete(id);
+            if (!ok) {
+                setSyncMsg("Couldn’t delete that game from your account. Check your connection and try again.");
+                setTimeout(() => setSyncMsg(""), 6000);
+                syncGames(user.id).then((m) => m && setSavedGames(m));
+            }
+        }
+    }
+    async function handleLogout() {
+        await pushCloud(true);
+        onLogout();
     }
     const restartLabel = sport === "hurling" ? "Puckout" : "Kickout";
     function pushEvent(evt) {
@@ -2073,6 +2315,11 @@ function GAATagger() {
         return (React.createElement("div", { style: shell, className: "flex items-center justify-center p-6" },
             React.createElement("style", null, fontImport),
             React.createElement("div", { className: "w-full max-w-md rounded-3xl p-8", style: { background: "rgba(11,46,35,0.55)", border: `1px solid ${LINE}` } },
+                user ? (React.createElement("div", { className: "flex items-center justify-between gap-3 mb-5 rounded-xl px-3 py-2", style: { background: PITCH_LIGHT, border: `1px solid ${LINE}` } },
+                    React.createElement("div", { className: "min-w-0" },
+                        React.createElement("div", { style: { color: MUTED, fontSize: 10, letterSpacing: "0.1em" }, className: "uppercase" }, "Signed in"),
+                        React.createElement("div", { className: "truncate", style: { fontSize: 12, fontWeight: 600 } }, user.email)),
+                    React.createElement("button", { onClick: handleLogout, className: "rounded-lg px-3 py-1.5 text-xs font-bold shrink-0", style: { border: `1px solid ${GOLD}`, color: GOLD } }, "Log out"))) : (React.createElement("div", { className: "text-center mb-4", style: { color: "#6E9584", fontSize: 10 } }, "Account login isn\u2019t switched on yet, games save on this device only.")),
                 React.createElement("div", { className: "text-center mb-1 text-sm uppercase", style: { color: GOLD, letterSpacing: "0.3em" } }, "Live Match Tagger"),
                 React.createElement("h1", { className: "text-center mb-7 text-5xl", style: { fontFamily: "Bebas Neue", letterSpacing: "0.03em", color: CREAM } }, "Throw-In"),
                 React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Home Team"),
@@ -2080,7 +2327,7 @@ function GAATagger() {
                 React.createElement(ColourPicker, { value: colourA, onChange: setColourA, takenKey: colourB }),
                 React.createElement(CrestUpload, { value: crestA, onChange: setCrestA, teamName: teamA }),
                 React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Away Team"),
-                React.createElement("input", { value: teamB, onChange: (e) => setTeamB(e.target.value), placeholder: "e.g. St Mary\u2019s", className: "w-full mb-2 rounded-xl px-4 py-3 text-lg font-semibold outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${TEAM_B}77` } }),
+                React.createElement("input", { value: teamB, onChange: (e) => setTeamB(e.target.value), placeholder: "e.g. St Mary's", className: "w-full mb-2 rounded-xl px-4 py-3 text-lg font-semibold outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${TEAM_B}77` } }),
                 React.createElement(ColourPicker, { value: colourB, onChange: setColourB, takenKey: colourA }),
                 React.createElement(CrestUpload, { value: crestB, onChange: setCrestB, teamName: teamB }),
                 React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Competition"),
@@ -2103,8 +2350,14 @@ function GAATagger() {
                         border: `1px solid ${sport === s ? GOLD : LINE}`,
                     } }, s)))),
                 React.createElement("button", { onClick: startTagging, disabled: !teamA.trim() || !teamB.trim(), className: "w-full rounded-xl py-4 font-bold text-lg tracking-wide disabled:opacity-40", style: { background: WON, color: "#0B2E23" } }, "Start Tagging"),
-                savedGames.length > 0 && (React.createElement("div", { className: "mt-8 pt-5", style: { borderTop: `1px solid ${LINE}` } },
-                    React.createElement("div", { className: "text-center uppercase mb-3", style: { color: GOLD, fontSize: 11, letterSpacing: "0.15em" } }, "Previous Games"),
+                (savedGames.length > 0 || (user && syncState === "syncing")) && (React.createElement("div", { className: "mt-8 pt-5", style: { borderTop: `1px solid ${LINE}` } },
+                    React.createElement("div", { className: "text-center uppercase", style: { color: GOLD, fontSize: 11, letterSpacing: "0.15em" } }, user ? "Your Saved Games" : "Previous Games"),
+                    user && (React.createElement("div", { className: "text-center mb-3 mt-1", style: { fontSize: 10, color: syncState === "offline" ? LOST : "#6E9584" } }, syncState === "syncing"
+                        ? "Syncing with your account…"
+                        : syncState === "offline"
+                            ? "Can’t reach your account right now. Showing games saved on this device."
+                            : "Saved to your account. Open them on any device.")),
+                    syncMsg && (React.createElement("div", { className: "text-center mb-3", style: { fontSize: 11, color: LOST } }, syncMsg)),
                     savedGames.map((g) => (React.createElement("div", { key: g.id, className: "rounded-xl p-3 mb-2", style: { background: PITCH_LIGHT, border: `1px solid ${LINE}` } },
                         React.createElement("div", { className: "font-bold text-sm truncate" },
                             g.state.teamA,
@@ -2153,11 +2406,23 @@ function GAATagger() {
                     React.createElement("div", { className: "font-bold", style: { fontFamily: "Bebas Neue", fontSize: sport === "football" ? "22px" : "30px" } }, fmtScore(scoreB.goals, scoreB.twoPt, scoreB.points, sport)))),
             matchMeta && (React.createElement("div", { className: "text-center mb-3", style: { color: MUTED, fontSize: "11px" } }, matchMeta)),
             !matchMeta && React.createElement("div", { className: "mb-3" }),
-            React.createElement("div", { className: "text-center mb-2", style: { fontSize: 10, color: saveFailed ? LOST : "#6E9584", marginTop: -8 } }, saveFailed
-                ? "Autosave isn’t available in this browser"
-                : savedAt
-                    ? `Autosaved ${new Date(savedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`
-                    : "Autosave starts with your first tag"),
+            React.createElement("div", { className: "text-center mb-2", style: { fontSize: 10, color: saveFailed ? LOST : "#6E9584", marginTop: -8 } },
+                saveFailed
+                    ? "Autosave isn’t available in this browser"
+                    : savedAt
+                        ? `Autosaved ${new Date(savedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`
+                        : "Autosave starts with your first tag",
+                user && savedAt && !saveFailed
+                    ? cloudState === "saving"
+                        ? " · Saving to your account…"
+                        : cloudState === "saved"
+                            ? " · Saved to your account"
+                            : cloudState === "offline"
+                                ? " · Offline, will save to your account when back online"
+                                : cloudState === "error"
+                                    ? " · Account save failed, retrying"
+                                    : ""
+                    : ""),
             React.createElement("div", { className: "flex gap-2 mb-3" },
                 [1, 2].map((h) => (React.createElement("button", { key: h, onClick: () => switchHalf(h), className: "flex-1 rounded-xl py-2 text-sm font-bold", style: {
                         background: half === h ? GOLD : "transparent",
@@ -2210,8 +2475,9 @@ function GAATagger() {
             pendingScore && (React.createElement("div", { className: "fixed inset-0 flex items-center justify-center p-6 z-50", style: { background: "rgba(0,0,0,0.6)" } },
                 React.createElement("div", { className: "w-full max-w-sm rounded-2xl p-5", style: { background: PITCH_LIGHT, border: `1px solid ${GOLD}` } },
                     React.createElement("div", { className: "text-center mb-1", style: { color: MUTED, fontSize: "11px" } }, pendingScore.team === "A" ? teamA : teamB),
-                    React.createElement("div", { className: "text-center font-bold mb-4", style: { fontFamily: "Bebas Neue", fontSize: "26px", color: GOLD, letterSpacing: "0.03em" } }, (_a = SHOT_OUTCOMES[sport].find((o) => o.key === pendingScore.outcome)) === null || _a === void 0 ? void 0 :
-                        _a.label,
+                    React.createElement("div", { className: "text-center font-bold mb-4", style: { fontFamily: "Bebas Neue", fontSize: "26px", color: GOLD, letterSpacing: "0.03em" } },
+                        (_a = SHOT_OUTCOMES[sport].find((o) => o.key === pendingScore.outcome)) === null || _a === void 0 ? void 0 :
+                            _a.label,
                         " \u2014 Score Origin?"),
                     React.createElement("div", { className: "grid grid-cols-2 gap-2 mb-3" }, [
                         { key: "ownRestart", label: `Own ${restartLabel}` },
@@ -2251,7 +2517,7 @@ function GAATagger() {
             setCopyStatus("Copied! Paste into a text editor and save as report.html");
         }
         catch (err) {
-            setCopyStatus("Couldn’t auto-copy — tap the box below, select all, then copy.");
+            setCopyStatus("Couldn't auto-copy — tap the box below, select all, then copy.");
         }
         setTimeout(() => setCopyStatus(null), 5000);
     }
@@ -2424,6 +2690,286 @@ function GAATagger() {
                         background: INK,
                         color: CREAM,
                     } })))))));
+}
+// ---------------- LOGIN / CREATE ACCOUNT ----------------
+const AUTH_INPUT = {
+    width: "100%",
+    background: PITCH_LIGHT,
+    color: CREAM,
+    border: `1px solid ${LINE}`,
+    borderRadius: 12,
+    padding: "13px 14px",
+    boxSizing: "border-box",
+    fontSize: 16,
+    outline: "none",
+    marginBottom: 10,
+};
+function AuthFrame({ children }) {
+    return (React.createElement("div", { style: {
+            minHeight: "100vh",
+            background: `radial-gradient(1200px 600px at 50% -10%, ${PITCH_LIGHT}, ${PITCH} 60%, ${INK})`,
+            fontFamily: "Inter, sans-serif",
+            color: CREAM,
+        }, className: "flex items-center justify-center p-6" },
+        React.createElement("style", null, fontImport),
+        React.createElement("div", { className: "w-full max-w-md" },
+            React.createElement("div", { className: "text-center mb-6" },
+                React.createElement("div", { style: { fontFamily: "Bebas Neue", fontSize: 54, lineHeight: 1, letterSpacing: "0.04em" } },
+                    React.createElement("span", { style: { color: GOLD } }, "Match"),
+                    " ",
+                    React.createElement("span", { style: { color: "#FFFFFF" } }, "Metrics")),
+                React.createElement("div", { className: "uppercase mt-1", style: { color: MUTED, fontSize: 11, letterSpacing: "0.3em" } }, "Live GAA Match Tagger"),
+                React.createElement("div", { className: "mt-3", style: { color: "#6E9584", fontSize: 11 } }, "Designed and published by Colin Murphy. All copyrights reserved.")),
+            React.createElement("div", { className: "rounded-3xl p-6", style: { background: "rgba(11,46,35,0.55)", border: `1px solid ${LINE}` } }, children))));
+}
+function AuthPage({ initialMode }) {
+    const [mode, setMode] = useState(initialMode || "login");
+    const [email, setEmail] = useState("");
+    const [password, setPassword] = useState("");
+    const [confirm, setConfirm] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(URL_AUTH_ERROR);
+    const [info, setInfo] = useState("");
+    function switchMode(m) {
+        setMode(m);
+        setError("");
+        setInfo("");
+    }
+    function friendly(err) {
+        const m = (err && err.message) || "Something went wrong. Please try again.";
+        if (/invalid login credentials/i.test(m))
+            return "That email and password don’t match. Check them and try again.";
+        if (/email not confirmed/i.test(m))
+            return "Please confirm your email first. Check your inbox for the link we sent.";
+        if (/rate limit|too many/i.test(m))
+            return "Too many attempts. Please wait a minute and try again.";
+        if (/failed to fetch|network/i.test(m))
+            return "Can’t reach the server. Check your internet connection.";
+        return m;
+    }
+    async function submit(e) {
+        e.preventDefault();
+        setError("");
+        setInfo("");
+        const em = email.trim();
+        if (!em)
+            return setError("Enter your email address.");
+        if (mode !== "forgot" && password.length < 8)
+            return setError("Your password needs at least 8 characters.");
+        if (mode === "signup" && password !== confirm)
+            return setError("The two passwords don’t match.");
+        setBusy(true);
+        try {
+            if (mode === "login") {
+                const { error: err } = await sb.auth.signInWithPassword({ email: em, password });
+                if (err)
+                    setError(friendly(err));
+            }
+            else if (mode === "signup") {
+                const { data, error: err } = await sb.auth.signUp({ email: em, password, options: { emailRedirectTo: window.location.origin } });
+                if (err)
+                    setError(friendly(err));
+                else if (!data.session) {
+                    setInfo(`We’ve sent a confirmation link to ${em}. Open it, then come back here and log in.`);
+                    setMode("login");
+                    setPassword("");
+                    setConfirm("");
+                }
+            }
+            else {
+                const { error: err } = await sb.auth.resetPasswordForEmail(em, { redirectTo: window.location.origin });
+                if (err)
+                    setError(friendly(err));
+                else
+                    setInfo(`If ${em} has an account, a reset link is on its way. Check your inbox.`);
+            }
+        }
+        catch (err) {
+            setError(friendly(err));
+        }
+        setBusy(false);
+    }
+    const tab = (key, label) => (React.createElement("button", { type: "button", onClick: () => switchMode(key), className: "flex-1 rounded-xl py-2.5 text-sm font-bold", style: {
+            background: mode === key ? GOLD : "transparent",
+            color: mode === key ? "#12231C" : CREAM,
+            border: `1px solid ${mode === key ? GOLD : LINE}`,
+        } }, label));
+    return (React.createElement(AuthFrame, null,
+        mode !== "forgot" ? (React.createElement("div", { className: "flex gap-2 mb-5" },
+            tab("login", "Log in"),
+            tab("signup", "Create account"))) : (React.createElement("div", { className: "mb-4" },
+            React.createElement("div", { className: "font-bold text-lg" }, "Reset your password"),
+            React.createElement("div", { style: { color: MUTED, fontSize: 12 } }, "Enter your email and we\u2019ll send you a link."))),
+        React.createElement("form", { onSubmit: submit },
+            React.createElement("input", { type: "email", autoComplete: "email", inputMode: "email", placeholder: "Email", value: email, onChange: (e) => setEmail(e.target.value), style: AUTH_INPUT }),
+            mode !== "forgot" && (React.createElement("input", { type: "password", autoComplete: mode === "login" ? "current-password" : "new-password", placeholder: mode === "signup" ? "Password (8+ characters)" : "Password", value: password, onChange: (e) => setPassword(e.target.value), style: AUTH_INPUT })),
+            mode === "signup" && (React.createElement("input", { type: "password", autoComplete: "new-password", placeholder: "Confirm password", value: confirm, onChange: (e) => setConfirm(e.target.value), style: AUTH_INPUT })),
+            error && (React.createElement("div", { className: "mb-3 rounded-xl px-3 py-2 text-sm", style: { background: "rgba(217,88,76,0.15)", border: `1px solid ${LOST}`, color: CREAM } }, error)),
+            info && (React.createElement("div", { className: "mb-3 rounded-xl px-3 py-2 text-sm", style: { background: "rgba(95,184,120,0.15)", border: `1px solid ${WON}`, color: CREAM } }, info)),
+            React.createElement("button", { type: "submit", disabled: busy, className: "w-full rounded-xl py-3.5 font-bold text-base tracking-wide disabled:opacity-50", style: { background: WON, color: "#0B2E23" } }, busy ? "Please wait…" : mode === "login" ? "Log in" : mode === "signup" ? "Create account" : "Send reset link")),
+        React.createElement("div", { className: "text-center mt-4", style: { fontSize: 13 } },
+            mode === "login" && (React.createElement("button", { type: "button", onClick: () => switchMode("forgot"), style: { color: MUTED, textDecoration: "underline" } }, "Forgot password?")),
+            mode === "forgot" && (React.createElement("button", { type: "button", onClick: () => switchMode("login"), style: { color: MUTED, textDecoration: "underline" } }, "Back to log in"))),
+        React.createElement("div", { className: "mt-5 pt-4", style: { borderTop: `1px solid ${LINE}`, color: MUTED, fontSize: 12, lineHeight: 1.6 } },
+            React.createElement("div", null, "\u2713 Tag hurling and football games live"),
+            React.createElement("div", null, "\u2713 Stats, dashboard and PDF reports"),
+            React.createElement("div", null, "\u2713 Every game saved to your account, on any device"))));
+}
+function NewPasswordPage({ onDone }) {
+    const [password, setPassword] = useState("");
+    const [confirm, setConfirm] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState("");
+    async function submit(e) {
+        e.preventDefault();
+        setError("");
+        if (password.length < 8)
+            return setError("Your password needs at least 8 characters.");
+        if (password !== confirm)
+            return setError("The two passwords don’t match.");
+        setBusy(true);
+        try {
+            const { error: err } = await sb.auth.updateUser({ password });
+            if (err)
+                setError(err.message);
+            else
+                onDone();
+        }
+        catch (err) {
+            setError("Can’t reach the server. Check your internet connection.");
+        }
+        setBusy(false);
+    }
+    return (React.createElement(AuthFrame, null,
+        React.createElement("div", { className: "mb-4" },
+            React.createElement("div", { className: "font-bold text-lg" }, "Choose a new password"),
+            React.createElement("div", { style: { color: MUTED, fontSize: 12 } }, "You\u2019ll be logged in once it\u2019s saved.")),
+        React.createElement("form", { onSubmit: submit },
+            React.createElement("input", { type: "password", autoComplete: "new-password", placeholder: "New password (8+ characters)", value: password, onChange: (e) => setPassword(e.target.value), style: AUTH_INPUT }),
+            React.createElement("input", { type: "password", autoComplete: "new-password", placeholder: "Confirm new password", value: confirm, onChange: (e) => setConfirm(e.target.value), style: AUTH_INPUT }),
+            error && (React.createElement("div", { className: "mb-3 rounded-xl px-3 py-2 text-sm", style: { background: "rgba(217,88,76,0.15)", border: `1px solid ${LOST}`, color: CREAM } }, error)),
+            React.createElement("button", { type: "submit", disabled: busy, className: "w-full rounded-xl py-3.5 font-bold text-base disabled:opacity-50", style: { background: WON, color: "#0B2E23" } }, busy ? "Please wait…" : "Save new password"))));
+}
+// ---------------- ACCOUNT GATE ----------------
+function GAATagger() {
+    // status: loading | out | in | recovery | local (accounts not switched on)
+    const [auth, setAuth] = useState({ status: CLOUD_ON ? "loading" : "local", user: null });
+    function applyUser(u) {
+        if (!u)
+            return;
+        const slim = { id: u.id, email: u.email || "" };
+        lsSet(LAST_USER_KEY, JSON.stringify(slim));
+        activateUser(slim.id);
+        setAuth({ status: "in", user: slim });
+    }
+    function useOfflineUser() {
+        try {
+            const last = JSON.parse(lsGet(LAST_USER_KEY) || "null");
+            if (last && last.id) {
+                activateUser(last.id);
+                setAuth({ status: "in", user: last, offline: true });
+                return true;
+            }
+        }
+        catch (err) {
+            /* fall through */
+        }
+        return false;
+    }
+    useEffect(() => {
+        if (!CLOUD_ON)
+            return undefined;
+        let alive = true;
+        function applyUserSafe(u) {
+            if (!u || recoveryPending)
+                return;
+            const slim = { id: u.id, email: u.email || "" };
+            lsSet(LAST_USER_KEY, JSON.stringify(slim));
+            setAuth((a) => {
+                if (a.status === "recovery")
+                    return a;
+                if (a.status === "in" && a.user && a.user.id === slim.id && !a.offline)
+                    return a;
+                activateUser(slim.id);
+                return { status: "in", user: slim };
+            });
+        }
+        // At a match with no signal, a returning user still gets in with their saved account.
+        const timeout = setTimeout(() => {
+            if (!alive)
+                return;
+            setAuth((a) => (a.status === "loading" ? (useOfflineUser() ? a : { status: "out", user: null }) : a));
+        }, 6000);
+        const { data: sub } = sb.auth.onAuthStateChange((event, session) => {
+            if (!alive)
+                return;
+            if (event === "PASSWORD_RECOVERY") {
+                recoveryPending = false;
+                setAuth({ status: "recovery", user: null });
+            }
+            else if (event === "SIGNED_OUT") {
+                lsSet(LAST_USER_KEY, null);
+                setAuth({ status: "out", user: null });
+            }
+            else if (session && session.user) {
+                applyUserSafe(session.user);
+            }
+        });
+        sb.auth.getSession().then(({ data, error }) => {
+            if (!alive)
+                return;
+            if (data && data.session)
+                applyUserSafe(data.session.user);
+            else if (error || navigator.onLine === false) {
+                if (!useOfflineUser())
+                    setAuth((a) => (a.status === "loading" ? { status: "out", user: null } : a));
+            }
+            else {
+                setAuth((a) => (a.status === "loading" && !recoveryPending ? { status: "out", user: null } : a));
+            }
+        });
+        // Back online after working offline: pick the real session up again.
+        const onOnline = () => {
+            sb.auth.getSession().then(({ data }) => {
+                if (alive && data && data.session)
+                    applyUserSafe(data.session.user);
+            });
+        };
+        window.addEventListener("online", onOnline);
+        return () => {
+            alive = false;
+            clearTimeout(timeout);
+            window.removeEventListener("online", onOnline);
+            sub.subscription.unsubscribe();
+        };
+    }, []);
+    async function logout() {
+        lsSet(LAST_USER_KEY, null);
+        try {
+            await sb.auth.signOut();
+        }
+        catch (err) {
+            /* ignore */
+        }
+        setAuth({ status: "out", user: null });
+    }
+    if (auth.status === "local")
+        return React.createElement(GAATaggerApp, { user: null, onLogout: () => { } });
+    if (auth.status === "loading") {
+        return (React.createElement("div", { style: { minHeight: "100vh", background: INK, color: MUTED, fontFamily: "Inter, sans-serif", fontSize: 14 }, className: "flex items-center justify-center" }, "Loading\u2026"));
+    }
+    if (auth.status === "recovery") {
+        return (React.createElement(NewPasswordPage, { onDone: async () => {
+                const { data } = await sb.auth.getSession();
+                if (data && data.session)
+                    applyUser(data.session.user);
+                else
+                    setAuth({ status: "out", user: null });
+            } }));
+    }
+    if (auth.status === "out")
+        return React.createElement(AuthPage, null);
+    return React.createElement(GAATaggerApp, { key: auth.user.id, user: auth.user, onLogout: logout });
 }
 
 ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(GAATagger));
