@@ -708,6 +708,14 @@ function ZoneCompare({ teamA, teamB, zonesA, zonesB }) {
 }
 const LEGACY_GAMES_KEY = "gaa-tagger-games-v1";
 const LAST_USER_KEY = "gaa-tagger-lastuser-v1";
+const PHASE_LABELS = { pre: "Not started", h1: "1st half", h1end: "Half time", h2: "2nd half", h2end: "Full time", done: "Completed" };
+function derivePhase(st) {
+    if (st && st.phase)
+        return st.phase;
+    if (st && st.events && st.events.length)
+        return st.half === 2 ? "h2" : "h1";
+    return "pre";
+}
 let gamesKey = LEGACY_GAMES_KEY;
 function readGames() {
     try {
@@ -2022,6 +2030,28 @@ function labelForEvent(e, restartLabel) {
         return e.scoreable ? "Foul Conceded · Scoreable" : "Foul Conceded";
     return "";
 }
+function TagLog({ events, teamA, teamB, restartLabel }) {
+    const [filter, setFilter] = useState("all");
+    const list = events.filter((e) => filter === "all" || e.half === filter);
+    const groups = [1, 2].map((h) => ({ h, items: list.filter((e) => e.half === h) })).filter((gr) => gr.items.length > 0);
+    return (React.createElement("div", null,
+        React.createElement("div", { className: "flex gap-2 mb-3" }, [
+            ["all", `All (${events.length})`],
+            [1, `1st half (${events.filter((e) => e.half === 1).length})`],
+            [2, `2nd half (${events.filter((e) => e.half === 2).length})`],
+        ].map(([k, label]) => (React.createElement("button", { key: String(k), onClick: () => setFilter(k), className: "flex-1 rounded-lg py-1.5 text-xs font-bold", style: {
+                background: filter === k ? PITCH_LIGHT : "transparent",
+                color: filter === k ? GOLD : MUTED,
+                border: `1px solid ${filter === k ? GOLD : LINE}`,
+            } }, label)))),
+        list.length === 0 && (React.createElement("div", { className: "text-center py-8", style: { color: "#6E9584", fontSize: 13 } }, "No tags to show.")),
+        groups.map((gr) => (React.createElement("div", { key: gr.h, className: "rounded-2xl overflow-hidden mb-3", style: { background: "rgba(11,46,35,0.55)", border: `1px solid ${LINE}` } },
+            React.createElement("div", { className: "text-center font-bold uppercase py-1.5", style: { background: PITCH_LIGHT, color: GOLD, fontSize: 11, letterSpacing: "0.12em" } }, gr.h === 1 ? "First Half" : "Second Half"),
+            gr.items.map((e) => (React.createElement("div", { key: e.id, className: "flex items-center gap-2 px-3 py-2 text-sm", style: { borderBottom: `1px solid ${LINE}` } },
+                React.createElement("span", { className: "tabular-nums shrink-0", style: { color: "#6E9584", width: 46 } }, fmtClock(e.clock || 0)),
+                React.createElement("span", { className: "shrink-0 truncate font-bold", style: { color: e.team === "A" ? TEAM_A : TEAM_B, maxWidth: "6rem" } }, e.team === "A" ? teamA : teamB),
+                React.createElement("span", { className: "flex-1 text-right", style: { color: CREAM } }, labelForEvent(e, restartLabel))))))))));
+}
 function GAATaggerApp({ user, onLogout }) {
     var _a;
     const [screen, setScreen] = useState("home");
@@ -2035,6 +2065,11 @@ function GAATaggerApp({ user, onLogout }) {
     const [events, setEvents] = useState([]);
     const [timers, setTimers] = useState({ 1: 0, 2: 0 });
     const [running, setRunning] = useState(false);
+    const [phase, setPhase] = useState("pre");
+    const [completedAt, setCompletedAt] = useState(null);
+    const [homeTab, setHomeTab] = useState("new");
+    const [histFilter, setHistFilter] = useState("all");
+    const [statsFrom, setStatsFrom] = useState("tag");
     const [statsTab, setStatsTab] = useState("full");
     const [confirmReset, setConfirmReset] = useState(false);
     const intervalRef = useRef(null);
@@ -2063,6 +2098,7 @@ function GAATaggerApp({ user, onLogout }) {
     const cloudSigRef = useRef("");
     const cloudBusyRef = useRef(false);
     const snapRef = useRef(null);
+    const loadedPhaseRef = useRef(null);
     TEAM_A = (TEAM_COLOURS.find((x) => x.key === colourA) || { hex: DEFAULT_TEAM_A }).hex;
     TEAM_B = (TEAM_COLOURS.find((x) => x.key === colourB) || { hex: DEFAULT_TEAM_B }).hex;
     useEffect(() => {
@@ -2073,10 +2109,10 @@ function GAATaggerApp({ user, onLogout }) {
         }
         return () => clearInterval(intervalRef.current);
     }, [running, half]);
-    snapRef.current = { gameId, sport, teamA, teamB, competition, matchDate, venue, half, events, timers, colourA, colourB, crestA, crestB, lengthA, lengthB };
+    snapRef.current = { gameId, sport, teamA, teamB, competition, matchDate, venue, half, events, timers, colourA, colourB, crestA, crestB, lengthA, lengthB, phase, completedAt };
     function saveNow() {
         const snap = snapRef.current;
-        if (!snap || !snap.gameId || snap.events.length === 0)
+        if (!snap || !snap.gameId || (snap.events.length === 0 && snap.phase !== "done"))
             return;
         const games = readGames().filter((g) => g.id !== snap.gameId);
         games.unshift({ id: snap.gameId, savedAt: Date.now(), state: snap });
@@ -2091,7 +2127,7 @@ function GAATaggerApp({ user, onLogout }) {
         if (!user || !sb || cloudBusyRef.current)
             return;
         const snap = snapRef.current;
-        if (!snap || !snap.gameId || snap.events.length === 0)
+        if (!snap || !snap.gameId || (snap.events.length === 0 && snap.phase !== "done"))
             return;
         const sig = JSON.stringify(snap);
         if (!force && sig === cloudSigRef.current)
@@ -2168,7 +2204,7 @@ function GAATaggerApp({ user, onLogout }) {
             document.removeEventListener("visibilitychange", onHide);
         };
     }, []);
-    function loadGame(g, target) {
+    function loadGame(g, target, tab, from) {
         const st = g.state;
         setGameId(g.id);
         setSport(st.sport || "football");
@@ -2187,10 +2223,14 @@ function GAATaggerApp({ user, onLogout }) {
         setLengthA(st.lengthA || "long");
         setLengthB(st.lengthB || "long");
         setRunning(false);
+        loadedPhaseRef.current = derivePhase(st);
+        setPhase(derivePhase(st));
+        setCompletedAt(st.completedAt || null);
         setPendingScore(null);
         setPendingTurnover(null);
         setPendingFoul(null);
-        setStatsTab("full");
+        setStatsTab(tab || "full");
+        setStatsFrom(from || "tag");
         setSavedAt(g.savedAt);
         setScreen(target);
     }
@@ -2268,9 +2308,37 @@ function GAATaggerApp({ user, onLogout }) {
     function undoLast() {
         setEvents((ev) => ev.slice(0, -1));
     }
-    function switchHalf(h) {
-        setRunning(false);
+    function startHalf(h) {
         setHalf(h);
+        setPhase(h === 1 ? "h1" : "h2");
+        setRunning(true);
+    }
+    function endHalf(h) {
+        setRunning(false);
+        setPhase(h === 1 ? "h1end" : "h2end");
+    }
+    function completeGame() {
+        setRunning(false);
+        setCompletedAt(Date.now());
+        setPhase("done");
+    }
+    function reopenGame() {
+        setCompletedAt(null);
+        setPhase("h2end");
+    }
+    // Keep the game saved whenever the match moves on (start, half time, full time, complete).
+    useEffect(() => {
+        const fromLoad = loadedPhaseRef.current === phase;
+        loadedPhaseRef.current = null;
+        if (!gameId || fromLoad)
+            return; // opening a saved game must not re-stamp it as just saved
+        saveNow();
+        pushCloud(phase === "done");
+    }, [phase]);
+    function leaveToHistory() {
+        saveNow();
+        pushCloud(false);
+        newMatch("history");
     }
     function startTagging() {
         if (!teamA.trim() || !teamB.trim())
@@ -2279,7 +2347,7 @@ function GAATaggerApp({ user, onLogout }) {
             setGameId(Date.now().toString(36));
         setScreen("tag");
     }
-    function newMatch() {
+    function newMatch(tab) {
         setEvents([]);
         setTimers({ 1: 0, 2: 0 });
         setRunning(false);
@@ -2300,6 +2368,10 @@ function GAATaggerApp({ user, onLogout }) {
         setGameId(null);
         setSavedAt(null);
         setReportHtml(null);
+        setPhase("pre");
+        setCompletedAt(null);
+        setStatsFrom("tag");
+        setHomeTab(tab === "history" ? "history" : "new");
         setScreen("home");
     }
     const fullSummary = summarize(events, "all");
@@ -2322,65 +2394,99 @@ function GAATaggerApp({ user, onLogout }) {
                         React.createElement("div", { style: { color: MUTED, fontSize: 10, letterSpacing: "0.1em" }, className: "uppercase" }, "Signed in"),
                         React.createElement("div", { className: "truncate", style: { fontSize: 12, fontWeight: 600 } }, user.email)),
                     React.createElement("button", { onClick: handleLogout, className: "rounded-lg px-3 py-1.5 text-xs font-bold shrink-0", style: { border: `1px solid ${GOLD}`, color: GOLD } }, "Log out"))) : (React.createElement("div", { className: "text-center mb-4", style: { color: "#6E9584", fontSize: 10 } }, "Account login isn\u2019t switched on yet, games save on this device only.")),
-                React.createElement("div", { className: "text-center mb-1 text-sm uppercase", style: { color: GOLD, letterSpacing: "0.3em" } }, "Live Match Tagger"),
-                React.createElement("h1", { className: "text-center mb-7 text-5xl", style: { fontFamily: "Bebas Neue", letterSpacing: "0.03em", color: CREAM } }, "Throw-In"),
-                React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Home Team"),
-                React.createElement("input", { value: teamA, onChange: (e) => setTeamA(e.target.value), placeholder: "e.g. Urhan", className: "w-full mb-4 rounded-xl px-4 py-3 text-lg font-semibold outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${TEAM_A}77` } }),
-                React.createElement(ColourPicker, { value: colourA, onChange: setColourA, takenKey: colourB }),
-                React.createElement(CrestUpload, { value: crestA, onChange: setCrestA, teamName: teamA }),
-                React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Away Team"),
-                React.createElement("input", { value: teamB, onChange: (e) => setTeamB(e.target.value), placeholder: "e.g. St Mary's", className: "w-full mb-2 rounded-xl px-4 py-3 text-lg font-semibold outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${TEAM_B}77` } }),
-                React.createElement(ColourPicker, { value: colourB, onChange: setColourB, takenKey: colourA }),
-                React.createElement(CrestUpload, { value: crestB, onChange: setCrestB, teamName: teamB }),
-                React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Competition"),
-                React.createElement("input", { value: competition, onChange: (e) => setCompetition(e.target.value), placeholder: "e.g. County Championship R1", className: "w-full mb-4 rounded-xl px-4 py-3 text-base font-medium outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${LINE}` } }),
-                React.createElement("div", { className: "grid grid-cols-2 gap-3 mb-4" },
-                    React.createElement("div", null,
-                        React.createElement("label", { className: "flex items-center gap-1 text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } },
-                            React.createElement(Calendar, { size: 12 }),
-                            " Date"),
-                        React.createElement("input", { type: "date", value: matchDate, onChange: (e) => setMatchDate(e.target.value), className: "w-full rounded-xl px-3 py-3 text-sm font-medium outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${LINE}` } })),
-                    React.createElement("div", null,
-                        React.createElement("label", { className: "flex items-center gap-1 text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } },
-                            React.createElement(MapPin, { size: 12 }),
-                            " Venue"),
-                        React.createElement("input", { value: venue, onChange: (e) => setVenue(e.target.value), placeholder: "Location", className: "w-full rounded-xl px-3 py-3 text-sm font-medium outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${LINE}` } }))),
-                React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Code"),
-                React.createElement("div", { className: "grid grid-cols-2 gap-2 mb-8" }, ["football", "hurling"].map((s) => (React.createElement("button", { key: s, onClick: () => setSport(s), className: "rounded-xl py-3 font-bold capitalize transition-colors", style: {
-                        background: sport === s ? GOLD : PITCH_LIGHT,
-                        color: sport === s ? "#12231C" : CREAM,
-                        border: `1px solid ${sport === s ? GOLD : LINE}`,
-                    } }, s)))),
-                React.createElement("button", { onClick: startTagging, disabled: !teamA.trim() || !teamB.trim(), className: "w-full rounded-xl py-4 font-bold text-lg tracking-wide disabled:opacity-40", style: { background: WON, color: "#0B2E23" } }, "Start Tagging"),
-                (savedGames.length > 0 || (user && syncState === "syncing")) && (React.createElement("div", { className: "mt-8 pt-5", style: { borderTop: `1px solid ${LINE}` } },
-                    React.createElement("div", { className: "text-center uppercase", style: { color: GOLD, fontSize: 11, letterSpacing: "0.15em" } }, user ? "Your Saved Games" : "Previous Games"),
-                    user && (React.createElement("div", { className: "text-center mb-3 mt-1", style: { fontSize: 10, color: syncState === "offline" ? LOST : "#6E9584" } }, syncState === "syncing"
-                        ? "Syncing with your account…"
-                        : syncState === "offline"
-                            ? "Can’t reach your account right now. Showing games saved on this device."
-                            : "Saved to your account. Open them on any device.")),
-                    syncMsg && (React.createElement("div", { className: "text-center mb-3", style: { fontSize: 11, color: LOST } }, syncMsg)),
-                    savedGames.map((g) => (React.createElement("div", { key: g.id, className: "rounded-xl p-3 mb-2", style: { background: PITCH_LIGHT, border: `1px solid ${LINE}` } },
-                        React.createElement("div", { className: "font-bold text-sm truncate" },
-                            g.state.teamA,
-                            " vs ",
-                            g.state.teamB),
-                        React.createElement("div", { style: { color: MUTED, fontSize: 11 } }, [g.state.competition, g.state.matchDate, g.state.sport === "hurling" ? "Hurling" : "Football"].filter(Boolean).join(" · ")),
-                        React.createElement("div", { style: { color: GOLD, fontSize: 12 } },
-                            gameSummary(g),
-                            " \u00B7 ",
-                            (g.state.events || []).length,
-                            " tags"),
-                        React.createElement("div", { style: { color: "#6E9584", fontSize: 10 } },
-                            "Saved ",
-                            new Date(g.savedAt).toLocaleString([], { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })),
-                        confirmDeleteId === g.id ? (React.createElement("div", { className: "flex gap-2 mt-2 items-center" },
-                            React.createElement("span", { className: "text-xs flex-1" }, "Delete this game?"),
-                            React.createElement("button", { onClick: () => deleteGame(g.id), className: "rounded-lg px-3 py-1.5 text-xs font-bold", style: { background: LOST, color: CREAM } }, "Delete"),
-                            React.createElement("button", { onClick: () => setConfirmDeleteId(null), className: "rounded-lg px-3 py-1.5 text-xs font-bold", style: { border: `1px solid ${LINE}` } }, "Cancel"))) : (React.createElement("div", { className: "flex gap-2 mt-2" },
-                            React.createElement("button", { onClick: () => loadGame(g, "tag"), className: "flex-1 rounded-lg py-1.5 text-xs font-bold", style: { background: WON, color: "#0B2E23" } }, "Resume Tagging"),
-                            React.createElement("button", { onClick: () => loadGame(g, "stats"), className: "flex-1 rounded-lg py-1.5 text-xs font-bold", style: { background: BLUE, color: "#12231C" } }, "View Stats"),
-                            React.createElement("button", { onClick: () => setConfirmDeleteId(g.id), className: "rounded-lg px-3 py-1.5 text-xs font-bold", style: { border: `1px solid ${LOST}`, color: LOST } }, "Delete")))))))))));
+                React.createElement("div", { className: "flex gap-2 mb-6" }, [
+                    ["new", "New Game"],
+                    ["history", `History${savedGames.length ? ` (${savedGames.length})` : ""}`],
+                ].map(([k, label]) => (React.createElement("button", { key: k, onClick: () => setHomeTab(k), className: "flex-1 rounded-xl py-2.5 text-sm font-bold", style: {
+                        background: homeTab === k ? GOLD : "transparent",
+                        color: homeTab === k ? "#12231C" : CREAM,
+                        border: `1px solid ${homeTab === k ? GOLD : LINE}`,
+                    } }, label)))),
+                homeTab === "new" && (React.createElement(React.Fragment, null,
+                    React.createElement("div", { className: "text-center mb-1 text-sm uppercase", style: { color: GOLD, letterSpacing: "0.3em" } }, "Live Match Tagger"),
+                    React.createElement("h1", { className: "text-center mb-7 text-5xl", style: { fontFamily: "Bebas Neue", letterSpacing: "0.03em", color: CREAM } }, "Throw-In"),
+                    React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Home Team"),
+                    React.createElement("input", { value: teamA, onChange: (e) => setTeamA(e.target.value), placeholder: "e.g. Urhan", className: "w-full mb-4 rounded-xl px-4 py-3 text-lg font-semibold outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${TEAM_A}77` } }),
+                    React.createElement(ColourPicker, { value: colourA, onChange: setColourA, takenKey: colourB }),
+                    React.createElement(CrestUpload, { value: crestA, onChange: setCrestA, teamName: teamA }),
+                    React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Away Team"),
+                    React.createElement("input", { value: teamB, onChange: (e) => setTeamB(e.target.value), placeholder: "e.g. St Mary's", className: "w-full mb-2 rounded-xl px-4 py-3 text-lg font-semibold outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${TEAM_B}77` } }),
+                    React.createElement(ColourPicker, { value: colourB, onChange: setColourB, takenKey: colourA }),
+                    React.createElement(CrestUpload, { value: crestB, onChange: setCrestB, teamName: teamB }),
+                    React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Competition"),
+                    React.createElement("input", { value: competition, onChange: (e) => setCompetition(e.target.value), placeholder: "e.g. County Championship R1", className: "w-full mb-4 rounded-xl px-4 py-3 text-base font-medium outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${LINE}` } }),
+                    React.createElement("div", { className: "grid grid-cols-2 gap-3 mb-4" },
+                        React.createElement("div", null,
+                            React.createElement("label", { className: "flex items-center gap-1 text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } },
+                                React.createElement(Calendar, { size: 12 }),
+                                " Date"),
+                            React.createElement("input", { type: "date", value: matchDate, onChange: (e) => setMatchDate(e.target.value), className: "w-full rounded-xl px-3 py-3 text-sm font-medium outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${LINE}` } })),
+                        React.createElement("div", null,
+                            React.createElement("label", { className: "flex items-center gap-1 text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } },
+                                React.createElement(MapPin, { size: 12 }),
+                                " Venue"),
+                            React.createElement("input", { value: venue, onChange: (e) => setVenue(e.target.value), placeholder: "Location", className: "w-full rounded-xl px-3 py-3 text-sm font-medium outline-none", style: { background: PITCH_LIGHT, color: CREAM, border: `1px solid ${LINE}` } }))),
+                    React.createElement("label", { className: "block text-xs uppercase tracking-wide mb-1.5", style: { color: MUTED } }, "Code"),
+                    React.createElement("div", { className: "grid grid-cols-2 gap-2 mb-8" }, ["football", "hurling"].map((s) => (React.createElement("button", { key: s, onClick: () => setSport(s), className: "rounded-xl py-3 font-bold capitalize transition-colors", style: {
+                            background: sport === s ? GOLD : PITCH_LIGHT,
+                            color: sport === s ? "#12231C" : CREAM,
+                            border: `1px solid ${sport === s ? GOLD : LINE}`,
+                        } }, s)))),
+                    React.createElement("button", { onClick: startTagging, disabled: !teamA.trim() || !teamB.trim(), className: "w-full rounded-xl py-4 font-bold text-lg tracking-wide disabled:opacity-40", style: { background: WON, color: "#0B2E23" } }, "Start Tagging"))),
+                homeTab === "history" && (() => {
+                    const isDone = (g) => g.state.phase === "done";
+                    const nDone = savedGames.filter(isDone).length;
+                    const shown = savedGames.filter((g) => (histFilter === "done" ? isDone(g) : histFilter === "live" ? !isDone(g) : true));
+                    const quick = (g, tab, label) => (React.createElement("button", { key: tab, onClick: () => loadGame(g, "stats", tab, "history"), className: "flex-1 rounded-lg py-1.5 text-xs font-bold", style: { background: BLUE, color: "#12231C" } }, label));
+                    return (React.createElement("div", null,
+                        React.createElement("div", { className: "text-center uppercase", style: { color: GOLD, fontSize: 11, letterSpacing: "0.15em" } }, "Match History"),
+                        React.createElement("div", { className: "text-center mb-3 mt-1", style: { fontSize: 10, color: user && syncState === "offline" ? LOST : "#6E9584" } }, !user
+                            ? "Saved on this device only."
+                            : syncState === "syncing"
+                                ? "Syncing with your account…"
+                                : syncState === "offline"
+                                    ? "Can’t reach your account right now. Showing games saved on this device."
+                                    : "Everything on your account, on any device."),
+                        syncMsg && (React.createElement("div", { className: "text-center mb-3", style: { fontSize: 11, color: LOST } }, syncMsg)),
+                        React.createElement("div", { className: "flex gap-2 mb-4" }, [
+                            ["all", `All (${savedGames.length})`],
+                            ["done", `Completed (${nDone})`],
+                            ["live", `In progress (${savedGames.length - nDone})`],
+                        ].map(([k, label]) => (React.createElement("button", { key: k, onClick: () => setHistFilter(k), className: "flex-1 rounded-lg py-1.5 text-xs font-bold", style: {
+                                background: histFilter === k ? PITCH_LIGHT : "transparent",
+                                color: histFilter === k ? GOLD : MUTED,
+                                border: `1px solid ${histFilter === k ? GOLD : LINE}`,
+                            } }, label)))),
+                        shown.length === 0 && (React.createElement("div", { className: "text-center py-8", style: { color: "#6E9584", fontSize: 13 } }, savedGames.length === 0 ? "No games yet. Tag your first game and it will appear here." : "No games in this view.")),
+                        shown.map((g) => (React.createElement("div", { key: g.id, className: "rounded-xl p-3 mb-3", style: { background: PITCH_LIGHT, border: `1px solid ${LINE}` } },
+                            React.createElement("div", { className: "flex items-start justify-between gap-2" },
+                                React.createElement("div", { className: "font-bold text-sm min-w-0 truncate" },
+                                    g.state.teamA,
+                                    " vs ",
+                                    g.state.teamB),
+                                React.createElement("span", { className: "shrink-0 rounded-full px-2 py-0.5 font-bold", style: { fontSize: 10, background: isDone(g) ? `${WON}33` : `${GOLD}33`, color: isDone(g) ? WON : GOLD } }, isDone(g) ? "Completed" : "In progress")),
+                            React.createElement("div", { style: { color: MUTED, fontSize: 11 } }, [g.state.competition, g.state.venue, g.state.matchDate, g.state.sport === "hurling" ? "Hurling" : "Football"].filter(Boolean).join(" · ")),
+                            React.createElement("div", { style: { color: GOLD, fontSize: 12 } },
+                                gameSummary(g),
+                                " \u00B7 ",
+                                (g.state.events || []).length,
+                                " tags"),
+                            React.createElement("div", { style: { color: "#6E9584", fontSize: 10 } },
+                                isDone(g) && g.state.completedAt ? "Completed " : "Saved ",
+                                new Date(isDone(g) && g.state.completedAt ? g.state.completedAt : g.savedAt).toLocaleString([], { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })),
+                            confirmDeleteId === g.id ? (React.createElement("div", { className: "flex gap-2 mt-2 items-center" },
+                                React.createElement("span", { className: "text-xs flex-1" }, "Delete this game for good?"),
+                                React.createElement("button", { onClick: () => deleteGame(g.id), className: "rounded-lg px-3 py-1.5 text-xs font-bold", style: { background: LOST, color: CREAM } }, "Delete"),
+                                React.createElement("button", { onClick: () => setConfirmDeleteId(null), className: "rounded-lg px-3 py-1.5 text-xs font-bold", style: { border: `1px solid ${LINE}` } }, "Cancel"))) : (React.createElement(React.Fragment, null,
+                                React.createElement("div", { className: "flex gap-2 mt-3" },
+                                    quick(g, "full", "Stats"),
+                                    quick(g, "dashboard", "Dashboard"),
+                                    quick(g, "report", "Report"),
+                                    quick(g, "tags", "Tags")),
+                                React.createElement("div", { className: "flex gap-2 mt-2" },
+                                    React.createElement("button", { onClick: () => loadGame(g, "tag"), className: "flex-1 rounded-lg py-1.5 text-xs font-bold", style: isDone(g) ? { border: `1px solid ${LINE}`, color: CREAM } : { background: WON, color: "#0B2E23" } }, isDone(g) ? "Open Tagging" : "Resume Tagging"),
+                                    React.createElement("button", { onClick: () => setConfirmDeleteId(g.id), className: "rounded-lg px-3 py-1.5 text-xs font-bold", style: { border: `1px solid ${LOST}`, color: LOST } }, "Delete")))))))));
+                })())));
     }
     // ---------------- TAG SCREEN ----------------
     if (screen === "tag") {
@@ -2396,13 +2502,13 @@ function GAATaggerApp({ user, onLogout }) {
                 React.createElement("div", { className: "text-center" },
                     React.createElement("div", { className: "uppercase tracking-widest mb-1", style: { color: MUTED, fontSize: "10px" } },
                         sport,
-                        " \u00B7 Half ",
-                        half),
+                        " \u00B7 ",
+                        PHASE_LABELS[phase],
+                        running ? "" : phase === "h1" || phase === "h2" ? " · paused" : ""),
                     React.createElement("div", { className: "text-2xl font-bold tabular-nums", style: { fontFamily: "Bebas Neue", letterSpacing: "0.05em", color: GOLD } }, fmtClock(timers[half])),
-                    React.createElement("div", { className: "flex gap-1 justify-center mt-1" },
-                        React.createElement("button", { onClick: () => setRunning((r) => !r), className: "rounded-lg p-1.5", style: { background: PITCH_LIGHT } }, running ? React.createElement(Pause, { size: 14 }) : React.createElement(Play, { size: 14 })),
-                        React.createElement("button", { onClick: () => setTimers((t) => ({ ...t, [half]: 0 })), className: "rounded-lg p-1.5", style: { background: PITCH_LIGHT } },
-                            React.createElement(RotateCcw, { size: 14 })))),
+                    (phase === "h1" || phase === "h2") && !running && (React.createElement("div", { className: "flex gap-1 justify-center mt-1" },
+                        React.createElement("button", { onClick: () => setTimers((t) => ({ ...t, [half]: 0 })), title: "Reset this half's clock", className: "rounded-lg p-1.5", style: { background: PITCH_LIGHT } },
+                            React.createElement(RotateCcw, { size: 14 }))))),
                 React.createElement("div", { className: "text-right" },
                     React.createElement("div", { className: "text-xs uppercase truncate", style: { color: TEAM_B } }, teamB),
                     React.createElement("div", { className: "font-bold", style: { fontFamily: "Bebas Neue", fontSize: sport === "football" ? "22px" : "30px" } }, fmtScore(scoreB.goals, scoreB.twoPt, scoreB.points, sport)))),
@@ -2425,22 +2531,50 @@ function GAATaggerApp({ user, onLogout }) {
                                     ? " · Account save failed, retrying"
                                     : ""
                     : ""),
-            React.createElement("div", { className: "flex gap-2 mb-3" },
-                [1, 2].map((h) => (React.createElement("button", { key: h, onClick: () => switchHalf(h), className: "flex-1 rounded-xl py-2 text-sm font-bold", style: {
-                        background: half === h ? GOLD : "transparent",
-                        color: half === h ? "#12231C" : CREAM,
-                        border: `1px solid ${half === h ? GOLD : LINE}`,
-                    } },
-                    "Half ",
-                    h))),
-                React.createElement("button", { onClick: undoLast, disabled: events.length === 0, className: "rounded-xl py-2 px-3 text-sm font-bold flex items-center gap-1 disabled:opacity-30", style: { border: `1px solid ${LOST}`, color: LOST } },
-                    React.createElement(Undo2, { size: 15 }),
-                    " Undo"),
-                React.createElement("button", { onClick: () => setScreen("stats"), className: "rounded-xl py-2 px-3 text-sm font-bold flex items-center gap-1", style: { background: BLUE, color: "#12231C" } },
-                    React.createElement(BarChart3, { size: 15 }),
-                    " Stats")),
-            React.createElement(TeamPanel, { name: teamA, color: TEAM_A, sport: sport, restartLabel: restartLabel, restartLength: lengthA, setRestartLength: setLengthA, shotType: shotTypeA, setShotType: setShotTypeA, ...handlersA }),
-            React.createElement(TeamPanel, { name: teamB, color: TEAM_B, sport: sport, restartLabel: restartLabel, restartLength: lengthB, setRestartLength: setLengthB, shotType: shotTypeB, setShotType: setShotTypeB, ...handlersB }),
+            phase === "done" ? (React.createElement("div", { className: "rounded-xl p-3 mb-3 text-center", style: { background: `${WON}22`, border: `1px solid ${WON}` } },
+                React.createElement("div", { className: "font-bold", style: { color: WON } }, "\u2713 Game completed and saved"),
+                React.createElement("div", { style: { fontSize: 11, color: MUTED } }, user
+                    ? cloudState === "saving"
+                        ? "Saving to your account…"
+                        : cloudState === "saved"
+                            ? "Saved to your account. Find it under History."
+                            : cloudState === "error" || cloudState === "offline"
+                                ? "Saved on this device. It will save to your account when you’re back online."
+                                : "Saved. Find it under History."
+                    : "Saved on this device. Find it under History."),
+                React.createElement("div", { className: "flex gap-2 mt-3" },
+                    React.createElement("button", { onClick: () => { setStatsFrom("tag"); setScreen("stats"); }, className: "flex-1 rounded-lg py-2 text-sm font-bold", style: { background: BLUE, color: "#12231C" } }, "View Stats"),
+                    React.createElement("button", { onClick: leaveToHistory, className: "flex-1 rounded-lg py-2 text-sm font-bold", style: { background: GOLD, color: "#12231C" } }, "History"),
+                    React.createElement("button", { onClick: reopenGame, className: "rounded-lg py-2 px-3 text-sm font-bold", style: { border: `1px solid ${LINE}`, color: CREAM } }, "Reopen")))) : (React.createElement("div", { className: "mb-3" },
+                React.createElement("div", { className: "flex gap-2 mb-2" },
+                    phase === "pre" && (React.createElement("button", { onClick: () => startHalf(1), className: "flex-1 rounded-xl py-3 font-bold text-sm flex items-center justify-center gap-1.5", style: { background: WON, color: "#0B2E23" } },
+                        React.createElement(Play, { size: 15 }),
+                        " Start 1st half")),
+                    (phase === "h1" || phase === "h2") && (React.createElement(React.Fragment, null,
+                        React.createElement("button", { onClick: () => setRunning((r) => !r), className: "flex-1 rounded-xl py-3 font-bold text-sm flex items-center justify-center gap-1.5", style: running ? { border: `1px solid ${GOLD}`, color: GOLD } : { background: WON, color: "#0B2E23" } }, running ? (React.createElement(React.Fragment, null,
+                            React.createElement(Pause, { size: 15 }),
+                            " Pause")) : (React.createElement(React.Fragment, null,
+                            React.createElement(Play, { size: 15 }),
+                            " Resume"))),
+                        React.createElement("button", { onClick: () => endHalf(phase === "h1" ? 1 : 2), className: "flex-1 rounded-xl py-3 font-bold text-sm", style: { border: `1px solid ${LOST}`, color: LOST } },
+                            "End ",
+                            phase === "h1" ? "1st" : "2nd",
+                            " half"))),
+                    phase === "h1end" && (React.createElement("button", { onClick: () => startHalf(2), className: "flex-1 rounded-xl py-3 font-bold text-sm flex items-center justify-center gap-1.5", style: { background: WON, color: "#0B2E23" } },
+                        React.createElement(Play, { size: 15 }),
+                        " Start 2nd half")),
+                    phase === "h2end" && (React.createElement("button", { onClick: completeGame, className: "flex-1 rounded-xl py-3 font-bold text-sm", style: { background: GOLD, color: "#12231C" } }, "\u2713 Save game & mark complete"))),
+                phase === "pre" && (React.createElement("div", { className: "text-center mb-2", style: { fontSize: 10, color: "#6E9584" } }, "Press Start 1st half to run the match clock. You can tag at any time.")),
+                React.createElement("div", { className: "flex gap-2" },
+                    React.createElement("button", { onClick: undoLast, disabled: events.length === 0, className: "flex-1 rounded-xl py-2 px-3 text-sm font-bold flex items-center justify-center gap-1 disabled:opacity-30", style: { border: `1px solid ${LOST}`, color: LOST } },
+                        React.createElement(Undo2, { size: 15 }),
+                        " Undo"),
+                    React.createElement("button", { onClick: () => { setStatsFrom("tag"); setScreen("stats"); }, className: "flex-1 rounded-xl py-2 px-3 text-sm font-bold flex items-center justify-center gap-1", style: { background: BLUE, color: "#12231C" } },
+                        React.createElement(BarChart3, { size: 15 }),
+                        " Stats")))),
+            React.createElement("div", { style: phase === "done" ? { opacity: 0.4, pointerEvents: "none" } : undefined },
+                React.createElement(TeamPanel, { name: teamA, color: TEAM_A, sport: sport, restartLabel: restartLabel, restartLength: lengthA, setRestartLength: setLengthA, shotType: shotTypeA, setShotType: setShotTypeA, ...handlersA }),
+                React.createElement(TeamPanel, { name: teamB, color: TEAM_B, sport: sport, restartLabel: restartLabel, restartLength: lengthB, setRestartLength: setLengthB, shotType: shotTypeB, setShotType: setShotTypeB, ...handlersB })),
             React.createElement("div", { className: "rounded-2xl p-3", style: { background: "rgba(11,46,35,0.55)", border: `1px solid ${LINE}` } },
                 React.createElement("div", { className: "uppercase tracking-widest mb-2", style: { color: MUTED, fontSize: "10px" } }, "Recent Tags"),
                 recent.length === 0 && (React.createElement("div", { className: "text-sm", style: { color: "#6E9584" } }, "No events tagged yet \u2014 tap a stat above to begin.")),
@@ -2555,7 +2689,7 @@ function GAATaggerApp({ user, onLogout }) {
     return (React.createElement("div", { style: shell, className: "p-3 pb-8" },
         React.createElement("style", null, fontImport),
         React.createElement("div", { className: "flex items-center justify-between mb-1 gap-2" },
-            React.createElement("button", { onClick: () => setScreen("tag"), className: "rounded-xl p-2 flex items-center gap-1 text-sm font-bold shrink-0", style: { background: PITCH_LIGHT } },
+            React.createElement("button", { onClick: () => (statsFrom === "history" ? leaveToHistory() : setScreen("tag")), className: "rounded-xl p-2 flex items-center gap-1 text-sm font-bold shrink-0", style: { background: PITCH_LIGHT } },
                 React.createElement(ArrowLeft, { size: 16 }),
                 " Back"),
             React.createElement("div", { className: "text-center flex-1 min-w-0" },
@@ -2577,20 +2711,22 @@ function GAATaggerApp({ user, onLogout }) {
         confirmReset && (React.createElement("div", { className: "rounded-xl p-3 mb-3 flex items-center justify-between gap-2", style: { background: `${LOST}22`, border: `1px solid ${LOST}` } },
             React.createElement("span", { className: "text-sm" }, "Clear this match and start a new one?"),
             React.createElement("div", { className: "flex gap-2 shrink-0" },
-                React.createElement("button", { onClick: newMatch, className: "rounded-lg px-3 py-1.5 text-sm font-bold", style: { background: LOST, color: CREAM } }, "Confirm"),
+                React.createElement("button", { onClick: () => newMatch("new"), className: "rounded-lg px-3 py-1.5 text-sm font-bold", style: { background: LOST, color: CREAM } }, "Confirm"),
                 React.createElement("button", { onClick: () => setConfirmReset(false), className: "rounded-lg px-3 py-1.5 text-sm font-bold", style: { background: PITCH_LIGHT } }, "Cancel")))),
-        React.createElement("div", { className: "flex gap-2 mb-3" }, [
+        React.createElement("div", { className: "flex flex-wrap gap-2 mb-3" }, [
             ["full", "Full Time"],
             ["first", "First Half"],
             ["second", "Second Half"],
             ["dashboard", "Dashboard"],
             ["report", "Report"],
-        ].map(([k, label]) => (React.createElement("button", { key: k, onClick: () => setStatsTab(k), className: "flex-1 rounded-xl py-2.5 font-bold text-xs", style: {
+            ["tags", "Tags"],
+        ].map(([k, label]) => (React.createElement("button", { key: k, onClick: () => setStatsTab(k), className: "rounded-xl py-2.5 font-bold text-xs", style: {
+                flex: "1 1 28%",
                 background: statsTab === k ? GOLD : "transparent",
                 color: statsTab === k ? "#12231C" : CREAM,
                 border: `1px solid ${statsTab === k ? GOLD : LINE}`,
             } }, label)))),
-        statsTab === "dashboard" ? (React.createElement(DashboardView, { events: events, sport: sport, teamA: teamA, teamB: teamB, competition: competition, venue: venue, matchDate: matchDate, restartLabel: restartLabel, crestA: crestA, crestB: crestB, timers: timers })) : statsTab === "report" ? (React.createElement(ReportView, { events: events, sport: sport, teamA: teamA, teamB: teamB, competition: competition, venue: venue, matchDate: matchDate, restartLabel: restartLabel, crestA: crestA, crestB: crestB, timers: timers })) : (React.createElement(React.Fragment, null,
+        statsTab === "tags" ? (React.createElement(TagLog, { events: events, teamA: teamA, teamB: teamB, restartLabel: restartLabel })) : statsTab === "dashboard" ? (React.createElement(DashboardView, { events: events, sport: sport, teamA: teamA, teamB: teamB, competition: competition, venue: venue, matchDate: matchDate, restartLabel: restartLabel, crestA: crestA, crestB: crestB, timers: timers })) : statsTab === "report" ? (React.createElement(ReportView, { events: events, sport: sport, teamA: teamA, teamB: teamB, competition: competition, venue: venue, matchDate: matchDate, restartLabel: restartLabel, crestA: crestA, crestB: crestB, timers: timers })) : (React.createElement(React.Fragment, null,
             React.createElement(Block, { title: `${restartLabel}s` },
                 React.createElement(TwoTeamDonutCard, { title: `${restartLabel} Retention`, teamA: teamA, teamB: teamB, colorA: TEAM_A, colorB: TEAM_B, scoredA: rsA.won, attemptsA: rsA.won + rsA.lost, scoredB: rsB.won, attemptsB: rsB.won + rsB.lost }),
                 React.createElement(RowsCard, { teamA: teamA, teamB: teamB }, restartRows())),
@@ -2716,12 +2852,8 @@ function AuthFrame({ children }) {
         React.createElement("style", null, fontImport),
         React.createElement("div", { className: "w-full max-w-md" },
             React.createElement("div", { className: "text-center mb-6" },
-                React.createElement("div", { style: { fontFamily: "Bebas Neue", fontSize: 54, lineHeight: 1, letterSpacing: "0.04em" } },
-                    React.createElement("span", { style: { color: GOLD } }, "Match"),
-                    " ",
-                    React.createElement("span", { style: { color: "#FFFFFF" } }, "Metrics")),
-                React.createElement("div", { className: "uppercase mt-1", style: { color: MUTED, fontSize: 11, letterSpacing: "0.3em" } }, "Live GAA Match Tagger"),
-                React.createElement("div", { className: "mt-3", style: { color: "#6E9584", fontSize: 11 } }, "Designed and published by Colin Murphy. All copyrights reserved.")),
+                React.createElement("img", { src: "logo.png", alt: "Match Metrics. Tag Live, Dashboard Reports", style: { display: "block", margin: "0 auto", width: 250, maxWidth: "72%", height: "auto" } }),
+                React.createElement("div", { className: "mt-4", style: { color: "#6E9584", fontSize: 11 } }, "Designed and published by Colin Murphy. All copyrights reserved.")),
             React.createElement("div", { className: "rounded-3xl p-6", style: { background: "rgba(11,46,35,0.55)", border: `1px solid ${LINE}` } }, children))));
 }
 function AuthPage({ initialMode }) {

@@ -1,10 +1,11 @@
 // Bump this version whenever you replace app.js or index.html so phones pick up the new files.
-const CACHE = "gaa-tagger-v14";
+const CACHE = "gaa-tagger-v15";
 
 const CORE = [
   "./",
   "./index.html",
   "./app.js",
+  "./logo.png",
   "./manifest.webmanifest",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
