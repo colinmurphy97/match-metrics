@@ -1,5 +1,5 @@
 // Bump this version whenever you replace app.js or index.html so phones pick up the new files.
-const CACHE = "gaa-tagger-v12";
+const CACHE = "gaa-tagger-v13";
 
 const CORE = [
   "./",
@@ -65,6 +65,8 @@ self.addEventListener("fetch", (event) => {
     );
     return;
   }
+
+  if (req.mode === "cors" && (url.hostname === "fonts.googleapis.com" || url.hostname === "fonts.gstatic.com")) return;
 
   const known = url.origin === self.location.origin || KNOWN_HOSTS.indexOf(url.hostname) !== -1;
   if (!known) return;

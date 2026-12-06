@@ -1179,13 +1179,25 @@ function ScoringMomentum({ events, teamA, teamB, uid, light }) {
             "Score margin after each score \u00B7 dots coloured by scoring team \u00B7 now: ",
             React.createElement("span", { style: { color: cGold } }, summary))));
 }
-function inlineStyles(src, dst) {
+const SKIP_PROPS = {
+    width: 1,
+    height: 1,
+    "inline-size": 1,
+    "block-size": 1,
+    "perspective-origin": 1,
+    "transform-origin": 1,
+    "grid-template-columns": 1,
+    "grid-template-rows": 1,
+};
+function inlineStyles(src, dst, isRoot) {
     if (!src || src.nodeType !== 1)
         return;
     const cs = window.getComputedStyle(src);
     let text = "";
     for (let i = 0; i < cs.length; i++) {
         const prop = cs[i];
+        if (!isRoot && SKIP_PROPS[prop])
+            continue;
         let val = cs.getPropertyValue(prop);
         if (prop === "font-family") {
             if (val.indexOf("Bebas") !== -1)
@@ -1195,22 +1207,55 @@ function inlineStyles(src, dst) {
         }
         text += prop + ":" + val + ";";
     }
-    dst.setAttribute("style", text);
+    const orig = src.getAttribute("style");
+    dst.setAttribute("style", text + (orig ? ";" + orig : ""));
     for (let i = 0; i < src.children.length; i++)
-        inlineStyles(src.children[i], dst.children[i]);
+        inlineStyles(src.children[i], dst.children[i], false);
+}
+const FONT_CSS_URL = "https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;500;600;700;800&display=swap";
+let fontCssCache = null;
+async function getFontCss() {
+    if (fontCssCache !== null)
+        return fontCssCache;
+    try {
+        const cssText = await (await fetch(FONT_CSS_URL)).text();
+        const blocks = [];
+        const re = /\/\* latin \*\/\s*(@font-face\s*\{[^}]*\})/g;
+        let m;
+        while ((m = re.exec(cssText)))
+            blocks.push(m[1]);
+        let css = blocks.length ? blocks.join("\n") : cssText;
+        const urls = Array.from(new Set((css.match(/url\(([^)]+)\)/g) || []).map((u) => u.slice(4, -1).replace(/["']/g, ""))));
+        for (const u of urls) {
+            const blob = await (await fetch(u)).blob();
+            const data = await new Promise((res) => {
+                const r = new FileReader();
+                r.onload = () => res(r.result);
+                r.readAsDataURL(blob);
+            });
+            css = css.split(u).join(data);
+        }
+        fontCssCache = css;
+    }
+    catch (err) {
+        fontCssCache = "";
+    }
+    return fontCssCache;
 }
 async function nodeToCanvas(node, bg) {
     const w = node.offsetWidth;
     const h = node.offsetHeight;
     const clone = node.cloneNode(true);
-    inlineStyles(node, clone);
+    inlineStyles(node, clone, true);
     clone.style.transform = "none";
     clone.style.margin = "0";
     clone.style.boxShadow = "none";
     clone.style.width = w + "px";
     clone.style.height = h + "px";
+    const fontCss = await getFontCss();
     const xhtml = new XMLSerializer().serializeToString(clone);
     const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '">' +
+        (fontCss ? "<defs><style type=\"text/css\"><![CDATA[" + fontCss + "]]></style></defs>" : "") +
         '<foreignObject x="0" y="0" width="100%" height="100%">' +
         '<div xmlns="http://www.w3.org/1999/xhtml" style="background:' + bg + ";width:" + w + "px;height:" + h + 'px;">' + xhtml + "</div>" +
         "</foreignObject></svg>";
@@ -1225,10 +1270,16 @@ async function nodeToCanvas(node, bg) {
     canvas.width = w * scale;
     canvas.height = h * scale;
     const ctx = canvas.getContext("2d");
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.scale(scale, scale);
-    ctx.drawImage(img, 0, 0, w, h);
+    const paint = () => {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(scale, scale);
+        ctx.drawImage(img, 0, 0, w, h);
+    };
+    paint();
+    await new Promise((r) => setTimeout(r, 250));
+    paint();
     return canvas;
 }
 function jpegsToPdf(jpegs) {
@@ -1606,7 +1657,7 @@ function ReportPages({ events, sport, teamA, teamB, competition, venue, matchDat
     })();
     const scA = scoreFor(full.A, sport), scB = scoreFor(full.B, sport);
     const crest = (src, name, col) => src ? (React.createElement("img", { src: src, alt: "", style: { width: 150, height: 150, objectFit: "contain" } })) : (React.createElement("div", { style: { width: 120, height: 120, borderRadius: 60, background: col, color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "Bebas Neue, Impact, sans-serif", fontSize: 52 } }, (name || "?").trim().charAt(0).toUpperCase()));
-    const teamBlock = (src, name, col) => (React.createElement("div", { style: { width: 240, textAlign: "center" } },
+    const teamBlock = (src, name, col) => (React.createElement("div", { style: { width: 215, textAlign: "center" } },
         React.createElement("div", { style: { height: 150, display: "flex", alignItems: "center", justifyContent: "center" } }, crest(src, name, col)),
         React.createElement("div", { style: { fontFamily: "Bebas Neue, Impact, sans-serif", fontSize: 38, color: R_INK, marginTop: 14, lineHeight: 1.05 } }, name),
         React.createElement("div", { style: { height: 4, width: 70, background: col, margin: "8px auto 0" } })));
@@ -1617,12 +1668,12 @@ function ReportPages({ events, sport, teamA, teamB, competition, venue, matchDat
                 React.createElement("div", { style: { fontFamily: "Bebas Neue, Impact, sans-serif", fontSize: 78, color: R_GREEN, margin: "56px 0 4px", lineHeight: 1.05, letterSpacing: "0.03em" } }, "Match Metrics"),
                 competition && React.createElement("div", { style: { fontSize: 20, color: R_INK, fontWeight: 600, letterSpacing: "0.04em" } }, competition),
                 React.createElement("div", { style: { height: 3, width: 90, background: "#E8B84B", margin: "16px auto 56px" } }),
-                React.createElement("div", { style: { display: "flex", justifyContent: "center", alignItems: "flex-start", gap: 28 } },
+                React.createElement("div", { style: { display: "flex", justifyContent: "center", alignItems: "flex-start", gap: 14 } },
                     teamBlock(crestA, teamA, colA),
-                    React.createElement("div", { style: { paddingTop: 40, minWidth: 130 } },
-                        React.createElement("div", { style: { fontFamily: "Bebas Neue, Impact, sans-serif", fontSize: 44, color: R_INK, lineHeight: 1 } }, fmtScore(scA.goals, scA.twoPt, scA.points, sport)),
-                        React.createElement("div", { style: { fontSize: 12, color: R_MUTED, margin: "6px 0" } }, "FULL TIME"),
-                        React.createElement("div", { style: { fontFamily: "Bebas Neue, Impact, sans-serif", fontSize: 44, color: R_INK, lineHeight: 1 } }, fmtScore(scB.goals, scB.twoPt, scB.points, sport))),
+                    React.createElement("div", { style: { paddingTop: 40, minWidth: 150, whiteSpace: "nowrap" } },
+                        React.createElement("div", { style: { fontFamily: "Bebas Neue, Impact, sans-serif", fontSize: 34, color: R_INK, lineHeight: 1, whiteSpace: "nowrap" } }, fmtScore(scA.goals, scA.twoPt, scA.points, sport)),
+                        React.createElement("div", { style: { fontSize: 12, color: R_MUTED, margin: "8px 0" } }, "FULL TIME"),
+                        React.createElement("div", { style: { fontFamily: "Bebas Neue, Impact, sans-serif", fontSize: 34, color: R_INK, lineHeight: 1, whiteSpace: "nowrap" } }, fmtScore(scB.goals, scB.twoPt, scB.points, sport))),
                     teamBlock(crestB, teamB, colB)),
                 React.createElement("div", { style: { margin: "64px auto 0", width: 460, textAlign: "left", borderTop: `1px solid ${R_LINE}` } }, [
                     ["Date", dateNice],
