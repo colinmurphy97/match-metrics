@@ -1,10 +1,12 @@
 // Bump this version whenever you replace app.js or index.html so phones pick up the new files.
-const CACHE = "gaa-tagger-v14";
+const CACHE = "gaa-tagger-v16";
 
 const CORE = [
   "./",
   "./index.html",
   "./app.js",
+  "./logo.png",
+  "./config.js",
   "./manifest.webmanifest",
   "./icons/icon-192.png",
   "./icons/icon-512.png",
@@ -27,7 +29,14 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(CACHE);
-      await cache.addAll(CORE);
+      // Save each file on its own, so one missing file can never stop the rest being saved for offline use.
+      await Promise.allSettled(
+        CORE.map(async (url) => {
+          const res = await fetch(new Request(url, { cache: "reload" }));
+          if (!res.ok) throw new Error(url + " " + res.status);
+          await cache.put(url, res);
+        })
+      );
       await Promise.allSettled(
         CDN.map(async (url) => {
           const res = await fetch(new Request(url, { mode: "no-cors" }));
@@ -69,7 +78,17 @@ self.addEventListener("fetch", (event) => {
 
   // Settings file: always try the network first so edits show up straight away.
   if (url.origin === self.location.origin && url.pathname.endsWith("/config.js")) {
-    event.respondWith(fetch(req).catch(() => caches.match(req)));
+    event.respondWith(
+      fetch(req)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE).then((c) => c.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then((m) => m || caches.match("./config.js")))
+    );
     return;
   }
 
